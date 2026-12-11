@@ -1,109 +1,318 @@
-# Memory · 跨会话记忆管理（workspace-state）
+# workspace-state · 跨会话记忆管理
 
-> 独立工具仓：把「多会话上下文管理」从毕设工程里拆出来，工具代码只放这里。
-> 第一批使用方：`E:\毕设`（只保留数据：`.agent\state.db` + `TASK.md`）。
-> 状态（2026-12-11）：v3.3.0 迭代完成，7 套测试 **393 项断言**全绿；DSH profile 已装载插件 1.3.0；毕设 `s.cmd` 已委托到本仓。
+> 给多会话 AI 编程加一层**可审计、可共享、两级存储**的记忆。
+> 局部库跟项目走，全局库跟机器走；对话里说一句就能建库，但绝不偷偷建。
 
-## 它解决什么
+当前版本：**server 3.3.0 / DSH 插件 1.3.0**  
+仓库：[github.com/yuwen-cmd/agent-](https://github.com/yuwen-cmd/agent-)
 
-多会话并行时，Agent 各干各的：锁互相踩、口径各说各话、新会话从零开始。这套工具把「记忆」拆成三层：
+---
 
-1. **接入层（插件）**：`agent/pre-step` 首轮自动跑 `resume`，把 `session_id` + `<2 KB` 热状态快照注入上下文；每会话一次，失败静默放行。
-2. **使用层（CLI）**：模型按需 `search` 查冷历史，按需 `claim/decide/event/complete` 写状态；写操作必须带 `--session`。
-3. **存储治理层（server.py + SQLite）**：WAL + `BEGIN IMMEDIATE` + 租约回收 + 2 KB 预算裁剪 + `TASK.md` 单向投影。
+## 1. 项目自述
 
-## 目录结构
+### 它解决什么问题
 
+多会话并行时，AI 编程常见三类失控：
+
+1. **失忆**：新会话从零开始，不知道项目目标、已做的决策、踩过的坑；
+2. **撞车**：多个会话同时改同一批文件，锁互相踩；
+3. **口径漂移**：同一个问题，不同会话给出不同结论，没人记得上一版。
+
+workspace-state 把“记忆”拆成三层：
+
+```text
+接入层（DSH 插件）
+  agent/pre-step 首轮自动 resume，注入 session_id + ≤2 KB 热状态
+        │
+使用层（CLI / MCP）
+  claim / decide / event / complete / search / deprecate / backup
+        │
+存储治理层（server.py + SQLite）
+  WAL + BEGIN IMMEDIATE + 租约回收 + 分桶预算 + TASK.md 单向投影
 ```
-E:\Memory\
-├─ s.cmd                          # 工作区无关的 CLI 包装（不切 cwd，数据落调用方工作区）
-├─ server\                        # 状态引擎（stdlib，零依赖）
-│  ├─ server.py                   # CLI + MCP 共用同一套函数
-│  ├─ cli_test.py                 # CLI 契约验收
-│  ├─ concurrency_test.py         # 并发/锁/租约验收
+
+### 核心设计
+
+| 设计 | 说明 |
+|---|---|
+| **双层记忆** | 局部 `<workspace>\.agent\state.db` 存项目任务/决策/事件；全局 `~\.agent\global.db` 存跨项目环境坑与通用规矩 |
+| **代码与数据分离** | 工具代码在本仓；项目数据只落在各工作区，本仓不保存任何 `state.db` |
+| **对话显式建库** | 插件只识别意图并下发一次 ≤300 B 指引；真正 `init` 由用户确认后的 AI 工具调用执行 |
+| **四态会话机** | `unmanaged / global_only / init_guided / managed`，已纳管目录绝不重复注入建库指引 |
+| **全局自动懒建** | 局部 `init` 顺手 `ensure_global()`；家目录只读时仍 exit 0 并标注 `global_init_skipped` |
+| **标签路由** | `node / pnpm / python / windows / dsh / claude-code / codex / cursor` 等标签决定全局规则是否注入 |
+| **分桶预算** | 全局 ≤512 B + 局部 ≤1536 B，总计 ≤2048 B；超限按优先级裁剪并输出水位行 |
+| **可审计** | `deprecate` 只打标签不删记录；`backup` 在线热备份并 `integrity_check`；`search --include-deprecated` 可回看 |
+| **失败放行** | 插件子进程超时、坏 JSON、内核缺失、全局库损坏都不阻塞主对话 |
+
+### 不是什么
+
+- 不是云同步：本地文件 + 单机 SQLite，无跨机器复制；
+- 不是向量数据库：检索用 SQLite FTS5 `trigram`，零第三方依赖；
+- 不是自动替你写代码的 Agent：它只维护“任务 / 决策 / 事件”三类状态。
+
+---
+
+## 2. 目录结构
+
+```text
+<repo>\
+├─ s.cmd                          # 工作区无关的 CLI 入口（不切 cwd）
+├─ server\
+│  ├─ server.py                   # CLI + MCP 共用内核（Python stdlib）
+│  ├─ cli_test.py                 # CLI 契约
 │  ├─ v22_hardening_test.py       # v2.2 加固回归
-│  ├─ memory_v3_test.py           # v3.0 双层记忆验收（迁移/检索/门禁/预算/promote）
-│  ├─ mcp_stdio_smoke.py          # MCP stdio 握手冒烟
-│  └─ README.md
+│  ├─ memory_v3_test.py           # v3.x 双层记忆
+│  ├─ concurrency_test.py         # 并发 / 锁 / 租约
+│  ├─ mcp_stdio_smoke.py          # MCP stdio 冒烟
+│  └─ README.md                   # 内核细节
 ├─ dsh-plugins\
-│  ├─ dsh-workspace-state\        # 在役插件：pre-step 自动注入（v2 双层）
-│  │  └─ test\two-tier.e2e.mjs    # 双库 / 仅全局 / 双无 三场景端到端
-│  └─ dsh-workspace-state-mcp\    # 归档：MCP 挂载 bundle（已下线）
-└─ docs\
-   ├─ 设计说明_上下文管理.md       # 设计思路与分层
-   ├─ 提示词_插件工作流程图.md      # 生成工作流图的提示词 + 修正版 Mermaid
-   ├─ 迁移说明_与毕设分离.md        # 现状、切换记录、剩余步骤
-   ├─ 原始_多会话并行方案_给Gemini.md
-   └─ 原始_状态记忆引擎v2续做_给Gemini.md
+│  ├─ dsh-workspace-state\        # 在役 DSH 插件（v1.3.0 四态机）
+│  │  ├─ index.js
+│  │  ├─ test\pre-step.test.mjs
+│  │  └─ test\two-tier.e2e.mjs
+│  └─ dsh-workspace-state-mcp\    # 归档：旧 MCP 挂载 bundle
+├─ docs\                          # 设计说明 / 迁移记录 / 人工验收
+├─ AGENTS.md                      # 给 AI 协作者的仓库约定
+└─ README.md
 ```
 
-## 双层记忆（v3.0）
+---
 
-| 库 | 位置 | 放什么 |
-|---|---|---|
-| 局部 | `<workspace>\.agent\state.db` | 任务、文件锁、项目专属决策/事件 |
-| 全局 | `~\.agent\global.db` | 本机环境坑、通用工具资产、个人交付规矩（跨项目共享） |
+## 3. 快速开始
 
-- **预建与空态**：`s.cmd init` 可在工作区创建即预建空库（0 任务/0 决策/0 事件），首次真实写入才生成 `TASK.md`；未纳管目录 **0 Token 静默且严格只读**（插件固定传 `--no-create-local`，绝不偷偷建 `.agent\state.db`），已纳管空库只注入一行 ≤120 B 存根（`managed_empty: session=… | write via …`），全局有规则时在全局段末尾附同一行提示。
-- **对话显式建库（v3.3）**：`init --harness dsh` 当轮返回 `session_id`（`dsh:<8hex>`）与 `cli_prefix`（有 `s.cmd` 用 `.\s.cmd`，否则用内核绝对路径），建完库当轮即可 `claim/decide/event`，无需重开会话；家目录与磁盘根目录一律 `refuse_unsafe_root`（exit 2），仅当用户确实要求开启记忆管理时由插件下发 ≤300 B 建库指引，未命中意图零子进程。
-- **四态会话机（v3.3 插件）**：每个 `dshSessionId` 维护 `unmanaged` / `global_only` / `init_guided` / `managed`；未纳管目录只对最后一条用户消息做中英文正则意图预筛，命中才下发一次性建库指引，已纳管目录绝不注入指引。
-- **全局内核兜底**：`init` 会顺手 `ensure_global()`（可用 `--local-only` 关闭）；家目录不可写时局部 init 仍成功并标注 `global_init_skipped`。插件按「局部 server → `~\.agent\server.py` → 插件同仓 `server\server.py`」三级回退；后两者按 `SERVER_VERSION` 择优（损坏/截断视为低版本），内核部署在 `global.db` 写锁内完成，只升不降；损坏内核会被 `ensure_global()` 自动重写修复。
-- **工作区归并**：`init` / `resume` / 读写命令默认从 cwd 向上找最近的 `.agent\state.db`，或按 `.git` 主仓根 / Git Worktree 的 `gitdir+commondir` 归并到主仓，Monorepo 子包与各分支共享同一套任务锁；畸形 `.git` 指针安全回退当前目录，向上探测到家目录即停；`--here` 强制在当前目录独立建库。
-- **屏蔽开关**：`<workspace>\.agent\no-global` 存在时，跳过全局加载与回退检索（显式 `--global` 写仍允许）。
-- **工程指纹门禁**：目录里没有 `.git` / `package.json` / `pyproject.toml` / `.agent\state.db` 等特征时，只加载 `tags` 含 `general` 的通用规矩（纯对话 0 Token 浪费）。
-- **标签路由**：自动探测 `node` / `pnpm` / `python` / `windows`（DSH 插件仓额外加 `dsh`），并把 `--harness dsh|claude-code|codex|cursor` 并入路由标签；无 `--role` 时自动签发 `<harness>:<8hex>`、缺省 `cli:<8hex>`；MCP 工具基线 9 个：`resume_session` 闭环会话对齐，`init_workspace` 支持 `here/no_gitignore/local_only/harness` 当轮建库并懒建全局，新建库同会话写入免 `active_locks_hint`。
-- **分桶预算**：全局桶 ≤512 B + 局部桶 ≤1536 B，总计 ≤2048 B；无全局时局部独享 2048 B；`resume` 末尾输出 `budget: global 310/512B | local 1520/1536B (2 truncated)` 水位行。
-- **检索与时效**：`events_fts` / `decisions_fts` 统一 `trigram`，中英文子串可查；关键词 <3 字符自动退回 `LIKE`；局部 0 命中回退全局；`--tag <tag>` 可按标签精确召回（带 `tag` 查全局时不再按项目标签过滤）；单次输出 ≤1024 B。结果摘要带 `[YYYY-MM-DD]` 日期前缀并按 BM25 分档 + 近期优先排序；`deprecate` 只打 `deprecated` 标签（不删记录，系统标签豁免 8 个上限），默认检索排除记录及其归档历史，`--include-deprecated` 可审计。
-- **备份**：`backup` 用 `sqlite3.backup` 做 WAL 安全在线热备份，默认文件名用 `O_CREAT|O_EXCL` 原子占位（同秒并发自动 `-1/-2`），落 `<db_dir>\backups\` 并执行 `integrity_check`；源缺失/非法 `--out` 在创建任何文件前拒绝。
-- **降级**：`~\.agent\global.db` 损坏（非 SQLite 字节）时，`resume` / `search` 跳过全局并在 `warnings` 标注 `global_db_corrupt`，局部读写不受影响。
-- **升格**：`promote` 默认冷态（`pinned=0`），`--pin` 才进全局热桶；家目录不可写时先局部打 `candidate-global` 暂存，恢复后 `promote --flush-candidates` 批量升格并剥离暂存标签。
+### 3.1 环境要求
 
-## 代码与数据分离（关键约定）
+- Python **3.13+**（只用标准库；SQLite 需带 FTS5）
+- Windows（`s.cmd`）；Linux/macOS 可直接调 `python server/server.py --cli`
+- DSH 插件额外需要 Node **24+**（仅测试用；插件本身零 npm 依赖）
 
-| | 位置 | 说明 |
-|---|---|---|
-| 工具代码 | `E:\Memory`（本仓） | 插件、server、测试、文档 |
-| 工作区数据 | `<workspace>\.agent\state.db` | **唯一真相**，每个项目一份，互不干扰 |
-| 人读视图 | `<workspace>\TASK.md` | 由 state.db 同事务生成，**禁手改** |
-
-本仓不保存任何项目的 `state.db`。`s.cmd` 不 `cd`，工作区根由 server 按「祖先 `.agent\state.db` → `.git` 主仓根 / Worktree」解析；要强制当前目录建库用 `--here`。
-
-## 快速使用（在项目根目录）
+### 3.2 获取代码
 
 ```bat
-E:\Memory\s.cmd init                          rem 预建空库（局部 + 全局），不写 TASK.md
-E:\Memory\s.cmd init --harness dsh             rem 当轮签发 dsh: session + cli_prefix
-E:\Memory\s.cmd init --local-only             rem 只建局部库
-E:\Memory\s.cmd init --global                 rem 只建机器级全局库并部署内核
-E:\Memory\s.cmd init --here                     rem 忽略向上归并，强制当前目录建库
-E:\Memory\s.cmd init --no-gitignore           rem 不自动补 .gitignore
-E:\Memory\s.cmd resume --ensure-global        rem 开场时顺手确保全局库（默认只读）
-E:\Memory\s.cmd resume --harness claude-code  rem 按客户端路由全局规则
-E:\Memory\s.cmd state --limit-events 5
-E:\Memory\s.cmd claim --task-id <id> --title "<名>" --session s-dev-xxxx
-E:\Memory\s.cmd event --task-id <id> --summary "<≤100字>" --session s-dev-xxxx
-E:\Memory\s.cmd decide --key <k> --value "<v>" --rationale "<why>" --session s-dev-xxxx
-E:\Memory\s.cmd complete --task-id <id> --summary "<结论>" --evidence "<命令与结果>" --session s-dev-xxxx
-E:\Memory\s.cmd search "<关键词>"                    rem 局部优先，0 命中回退全局
-E:\Memory\s.cmd search "<关键词>" --local            rem 只查局部
-E:\Memory\s.cmd search "<关键词>" --include-deprecated  rem 审计已废弃记录
-E:\Memory\s.cmd search --tag "<标签>"                rem 按标签精确召回（可加关键词组合）
-E:\Memory\s.cmd deprecate --type decide --id <key> --reason "<原因>"   rem 逻辑废弃，不删库
-E:\Memory\s.cmd decide --global --key <k> --value "<本机环境坑>" --tags "node,windows" --session s-dev-xxxx
-E:\Memory\s.cmd event  --global --summary "<通用坑>" --tags "general" --session s-dev-xxxx
-E:\Memory\s.cmd promote --type decide --id <key> --tags "general" --session s-dev-xxxx
-E:\Memory\s.cmd promote --type decide --id <key> --pin --session s-dev-xxxx   rem 升格为热决策
-E:\Memory\s.cmd promote --flush-candidates --session s-dev-xxxx               rem 批量升格 candidate-global
-E:\Memory\s.cmd backup                        rem 局部库 WAL 在线热备份 + integrity_check
-E:\Memory\s.cmd backup --global --out D:\bak\global.db
+git clone https://github.com/yuwen-cmd/agent-.git E:\Memory
+cd /d E:\Memory
 ```
 
-- 退出码：`0` 成功 / `2` 参数错 / `3` 业务拒绝（锁冲突等） / `1` 内部错误。
-- `claim` / `complete` / `heartbeat` / `release` **禁止** `--global`（任务与文件锁只属于局部工作区），传了直接 exit 2。
-- stdout 永远是单行 JSON；长输出先落 `.tmp` 再过滤。
-- 直接 `python server\server.py` 或 `s.cmd` 都以「当前目录」为起点解析工作区根（向上归并 / Worktree）；显式设 `AGENT_STATE_DB` 可覆盖。
+如果你已经装在别处，下文把 `E:\Memory` 换成实际路径即可。
 
-## 验证本仓
+### 3.3 第一次建库
+
+在**项目根目录**执行：
+
+```bat
+E:\Memory\s.cmd init --harness dsh
+```
+
+返回示例：
+
+```json
+{
+  "ok": true,
+  "scope": "local",
+  "db_path": "E:\\你的项目\\.agent\\state.db",
+  "workspace_root": "E:\\你的项目",
+  "already_exists": false,
+  "session_id": "dsh:1a2b3c4d",
+  "cli_prefix": "python -X utf8 \"E:\\Memory\\server\\server.py\" --cli",
+  "global_auto_init": true,
+  "global_created": true
+}
+```
+
+- `session_id`：当轮可直接用于 `claim/decide/event`；
+- `cli_prefix`：工作区有 `s.cmd` 时为 `.\s.cmd`，否则为内核绝对路径；
+- `already_exists`：复用祖先/主仓已有库时为 `true`；
+- 家目录、磁盘根目录会被拒绝（`refuse_unsafe_root`，exit 2）。
+
+### 3.4 也可以只用对话
+
+在 DSH 新会话里说：
+
+```text
+给当前项目建立记忆管理
+```
+
+插件会注入一条 ≤300 B 的指引：
+
+```text
+<workspace-state>
+init_guidance: 确需开启本项目记忆管理时执行：
+.\s.cmd init --harness dsh
+否则忽略；用返回的 session_id/cli_prefix 继续。
+</workspace-state>
+```
+
+AI 读到后执行 `init`，再用返回的 `session_id` 当轮继续写状态。  
+插件**不会**自己建库；未命中意图时零子进程、零 Token。
+
+常用触发说法：
+
+```text
+建立记忆管理 / 开启项目记忆库 / 初始化局部记忆
+新建记忆库 / 打开记忆管理 / init workspace memory
+```
+
+---
+
+## 4. 使用说明
+
+### 4.1 写入任务与决策
+
+所有写操作必须带 `--session`：
+
+```bat
+rem 认领任务（进入 in_progress，占文件锁）
+E:\Memory\s.cmd claim --task-id intern-001 --title "实习期第一个任务" --session dsh:1a2b3c4d
+
+rem 追加进度事件（自动续租）
+E:\Memory\s.cmd event --task-id intern-001 --summary "完成环境搭建" --session dsh:1a2b3c4d
+
+rem 写项目决策
+E:\Memory\s.cmd decide --key project.goal --value "完成实习期记忆管理接入" --session dsh:1a2b3c4d
+
+rem 完工并释放锁
+E:\Memory\s.cmd complete --task-id intern-001 --summary "接入完成" --evidence "pytest 全绿" --session dsh:1a2b3c4d
+```
+
+`claim` / `complete` 只允许局部库；传 `--global` 会直接 exit 2。
+
+### 4.2 查看状态
+
+```bat
+E:\Memory\s.cmd state
+E:\Memory\s.cmd state --limit-events 5
+E:\Memory\s.cmd resume --harness dsh
+```
+
+`TASK.md` 是 `state.db` 的同事务投影，**不要手改**；下一次写操作会覆盖它。
+
+### 4.3 检索
+
+```bat
+E:\Memory\s.cmd search "关键词"                 rem 局部优先，0 命中回退全局
+E:\Memory\s.cmd search "关键词" --local         rem 只查局部
+E:\Memory\s.cmd search --tag python             rem 按标签精确召回
+E:\Memory\s.cmd search "关键词" --include-deprecated
+```
+
+- FTS5 `trigram`：中英文子串可查；
+- 关键词 <3 字符自动退回 `LIKE`；
+- 单次输出 ≤1024 B，摘要带 `[YYYY-MM-DD]` 日期。
+
+### 4.4 全局记忆
+
+```bat
+rem 写跨项目环境坑 / 通用规矩（必须带标签）
+E:\Memory\s.cmd decide --global --key env.python --value "本机 Python 3.13" --tags "python,windows" --session dsh:1a2b3c4d
+
+rem 把局部决策升格到全局（默认冷态 pinned=0）
+E:\Memory\s.cmd promote --type decide --id project.goal --tags "general" --session dsh:1a2b3c4d
+
+rem 升格为全局热决策（会进入 resume 全局桶）
+E:\Memory\s.cmd promote --type decide --id project.goal --pin --session dsh:1a2b3c4d
+
+rem 批量升格 candidate-global 暂存记录
+E:\Memory\s.cmd promote --flush-candidates --session dsh:1a2b3c4d
+```
+
+禁用全局加载：在项目下创建空文件 `.agent\no-global`。
+
+### 4.5 废弃与备份
+
+```bat
+E:\Memory\s.cmd deprecate --type decide --id old.key --reason "已被新方案替代"
+E:\Memory\s.cmd search "old.key" --include-deprecated   rem 审计
+
+E:\Memory\s.cmd backup                                  rem 局部库热备份
+E:\Memory\s.cmd backup --global --out D:\bak\global.db  rem 全局库备份
+```
+
+`deprecate` 只打 `deprecated` 标签并归档，不删除记录；默认检索会排除它。
+
+### 4.6 退出码
+
+| 码 | 含义 |
+|---:|---|
+| `0` | 成功 |
+| `1` | 内部错误 |
+| `2` | 参数错 / 拒绝（如危险目录、缺 `--session`） |
+| `3` | 业务拒绝（锁冲突、库不可写、备份源缺失等） |
+
+stdout 始终是单行 JSON；长输出请重定向到文件后过滤。
+
+---
+
+## 5. DSH 插件
+
+### 5.1 安装
+
+DSH → **Plugins** → **Add plugin** → 选择本仓 `dsh-plugins\dsh-workspace-state`。  
+安装后**新会话**生效；已存在的会话不追溯。
+
+### 5.2 四态机
+
+| 状态 | 含义 | 后续轮次 |
+|---|---|---|
+| `unmanaged` | 无局部库、未命中全局规则 | 只做意图预筛 |
+| `global_only` | 无局部库，但已注入全局规则 | 只做意图预筛 |
+| `init_guided` | 已下发一次建库指引 | 直接放行，不重复 |
+| `managed` | 局部库已存在并完成注入 | 锁定，不再触发 |
+
+### 5.3 边界
+
+- 未纳管目录固定传 `--no-create-local`，**绝不偷建** `.agent\state.db`；
+- 意图预筛只看**最后一条用户消息**，忽略 assistant/system/自身注入；
+- 已纳管目录即使说“建立记忆管理”也不会再注入指引；
+- 子进程失败、坏 JSON、内核缺失全部静默放行。
+
+---
+
+## 6. MCP（可选）
+
+`server.py` 同时提供 MCP stdio 服务，工具基线 **9 个**：
+
+| 工具 | 用途 |
+|---|---|
+| `get_workspace_state` | 读状态快照 |
+| `claim_task` | 认领任务 |
+| `append_event` | 追加事件 |
+| `complete_task` | 完工/阻塞 |
+| `set_decision` | 写决策 |
+| `search_memory` | 检索 |
+| `deprecate_record` | 逻辑废弃 |
+| `resume_session` | 会话对齐，签发 session_id |
+| `init_workspace` | 按需建局部库（`here/no_gitignore/local_only/harness`） |
+
+示例配置：
+
+```json
+{
+  "mcpServers": {
+    "workspace-state": {
+      "command": "python",
+      "args": ["-X", "utf8", "E:\\Memory\\server\\server.py"]
+    }
+  }
+}
+```
+
+---
+
+## 7. 配置与环境变量
+
+| 变量 / 文件 | 作用 |
+|---|---|
+| `AGENT_STATE_DB` | 显式指定局部库路径（覆盖 cwd 归并） |
+| `AGENT_GLOBAL_DB` | 显式指定全局库路径 |
+| `AGENT_TASK_MD` | 显式指定 `TASK.md` 投影路径 |
+| `AGENT_NO_GLOBAL=1` | 本次命令跳过全局库 |
+| `.agent\no-global` | 该工作区永久屏蔽全局加载 |
+| `AGENT_SESSION_ID` | 缺 `--session` 时的兜底身份（不推荐） |
+
+---
+
+## 8. 测试
 
 ```bat
 python server\cli_test.py
@@ -112,22 +321,44 @@ python server\memory_v3_test.py
 python server\concurrency_test.py
 python server\mcp_stdio_smoke.py
 node --experimental-test-isolation=none --test dsh-plugins\dsh-workspace-state\test\pre-step.test.mjs
-node dsh-plugins\dsh-workspace-state\test\two-tier.e2e.mjs   rem 需真实 python 子进程；沙箱内需完全权限
+node dsh-plugins\dsh-workspace-state\test\two-tier.e2e.mjs
 ```
 
-> 沙箱内 Node 默认子进程隔离会报 `spawn EPERM`，加 `--experimental-test-isolation=none` 即可；
-> 端到端脚本自己 spawn python，受限沙箱里会 EPERM，需在完全权限下跑。
-> 测试统一用系统临时目录下的普通目录（不用 `mkdtemp`：其 0700 DACL 在沙箱里写不进去）。
+| 套件 | 断言数 |
+|---|---:|
+| CLI | 47 |
+| v2.2 加固 | 23 |
+| v3.x 双层记忆 | 89 |
+| 并发/锁/租约 | 68 |
+| MCP stdio | 50 |
+| 插件单测 | 8 |
+| 插件 e2e | 108 |
+| **合计** | **393** |
 
-## 与毕设的关系
+> e2e 需要真实 python 子进程，受限沙箱中需完全权限；单测用 `--experimental-test-isolation=none` 规避 Node 子进程隔离的 `spawn EPERM`。
 
-- `E:\毕设` 是**第一个使用方**，不是工具的家：它只该有 `.agent\state.db`、`TASK.md` 和调用 `s.cmd` 的习惯。
-- DSH profile 的插件 link 已切到本仓（`E:/Memory/dsh-plugins/dsh-workspace-state`），**重启 DSH 后**新会话生效。
-- `E:\毕设\s.cmd` 已改为**委托入口**（`pushd` 到毕设根 → `call E:\Memory\s.cmd`），旧副本作为 fallback 保留。
-- `E:\毕设\.agent\` 里的旧工具副本因红线「禁 rm/mv」+ 沙箱 ACL 禁删，暂留待清理；见 `docs/迁移说明_与毕设分离.md`。
+---
 
-## 红线
+## 9. 设计约束
 
-- 禁 `rm` / `mv` / `os.replace`；零第三方依赖；`TASK.md` 禁手改。
-- 插件只做「读 + 注入」，状态机业务只在 `server.py`。
-- 任何辅助设施失败都必须放行，绝不阻塞主对话。
+- **零第三方依赖**：Python 只用标准库；插件零 npm 依赖；
+- **禁 `rm` / `mv` / `os.replace`**：删除与替换都靠数据库事务和追加写；
+- **WAL + `BEGIN IMMEDIATE`**：所有写操作在短事务内完成；
+- **写前脱敏**：`sk-...`、Bearer、token 等常见密钥形态替换为 `[REDACTED]`；
+- **`TASK.md` 禁手改**：它是投影，不是真相；
+- **失败放行**：任何辅助设施故障都不能阻塞主对话；
+- **不污染真实数据**：测试统一使用临时库与隔离 home。
+
+---
+
+## 10. 版本与状态
+
+- `server/server.py`：**3.3.0**
+- `dsh-plugins/dsh-workspace-state`：**1.3.0**
+- 标签：`v3.3.0`
+- 数据库表结构：兼容 v2.2.1 / v3.2，启动时自动迁移
+- 本仓不保存任何项目的 `.agent\state.db` / `TASK.md`
+
+## 11. 许可
+
+本仓为个人项目，暂未附开源许可证；如需复用请先联系仓库所有者。
