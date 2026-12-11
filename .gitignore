@@ -8,3 +8,20 @@ __pycache__/
 *.pyc
 node_modules/
 *.log
+
+# 运行期数据库与备份（防止误提交 SQLite 文件）
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# 本地环境与密钥
+.env
+.env.*
+*.pem
+*.key
+
+# 编辑器目录
+.vscode/
+.idea/
