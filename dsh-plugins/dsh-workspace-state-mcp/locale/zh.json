@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "工作区状态板 MCP",
+    "description": "把 E:\\毕设 的 workspace-state 状态板挂成 MCP 服务（stdio），暴露 6 个工具：get_workspace_state / claim_task / append_event / complete_task / set_decision / search_memory。",
+    "detail": "docs/DETAIL.md"
+  }
+}

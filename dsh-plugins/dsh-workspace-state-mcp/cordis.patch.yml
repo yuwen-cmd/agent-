@@ -1,0 +1,14 @@
+- insert:
+    - id: workspace-state-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: workspace
+        transport: stdio
+        command: 'C:\Users\tianxuan4\AppData\Local\Programs\Python\Python313\python.exe'
+        args:
+          - -X
+          - utf8
+          - .agent/mcp-state-server/server.py
+          - --mcp
+        cwd: E:\毕设
+        failOnStartupError: false

@@ -1,0 +1,7 @@
+- insert:
+    - id: workspace-state
+      name: '@local/dsh-workspace-state'
+      config:
+        role: dev
+        timeoutMs: 3000
+        python: 'C:\Users\tianxuan4\AppData\Local\Programs\Python\Python313\python.exe'

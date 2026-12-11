@@ -1,0 +1,10 @@
+# 工作区数据（每个项目自己的，不进仓库）
+.agent/
+TASK.md
+
+# 调试与构建产物
+.tmp/
+__pycache__/
+*.pyc
+node_modules/
+*.log

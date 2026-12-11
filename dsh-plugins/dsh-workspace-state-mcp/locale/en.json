@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Workspace state MCP",
+    "description": "Mounts the E:\\毕设 workspace-state board as an MCP server over stdio, exposing six tools: get_workspace_state / claim_task / append_event / complete_task / set_decision / search_memory.",
+    "detail": "docs/DETAIL.md"
+  }
+}

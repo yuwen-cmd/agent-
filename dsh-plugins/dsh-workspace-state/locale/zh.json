@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "工作区状态板唤醒",
+    "description": "会话首轮自动探测局部 .agent/state.db 与全局 ~/.agent/global.db，执行一次 resume，按标签与预算注入 session_id、全局≤512B + 局部≤1536B 快照；无状态板项目静默跳过。",
+    "detail": "docs/DETAIL.md"
+  }
+}

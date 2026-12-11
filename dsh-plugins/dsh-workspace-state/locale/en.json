@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Workspace state wake",
+    "description": "On a session's first step, detects the local .agent/state.db and the global ~/.agent/global.db, runs resume once, and injects the session id with a tag-routed snapshot (global ≤512 B + local ≤1536 B); projects without a state board are skipped silently.",
+    "detail": "docs/DETAIL.md"
+  }
+}
